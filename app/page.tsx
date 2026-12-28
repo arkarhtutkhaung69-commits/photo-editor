@@ -1,9 +1,22 @@
 "use client";
 
 import { PointerEvent as RPE, useEffect, useRef, useState } from "react";
-import { Doc, Layer, db, newLayer, noAdj, presets, render } from "./editor";
+import { Doc, Layer, LayerPatch, db, exportImage, isDoc, newImage, newShape, noAdj, presets, render, toDocPoint, toLayerSpace } from "./editor";
 
 const empty: Doc = { w: 1200, h: 800, layers: [] };
+const sliderMax: Record<keyof typeof noAdj, number> = { brightness: 200, contrast: 200, saturate: 200, blur: 20, grayscale: 100, sepia: 100 };
+const cropSides = { l: "left", r: "right", t: "top", b: "bottom" } as const;
+const blendModes = ["source-over", "multiply", "screen", "overlay", "darken", "lighten", "difference"];
+
+function Slider({ label, value, min, max, onChange }: { label: string; value: number; min: number; max: number; onChange: (n: number) => void }) {
+  return (
+    <label className="flex items-center gap-2">
+      <span className="w-20 capitalize">{label}</span>
+      <input className="min-w-0 flex-1" type="range" min={min} max={max} value={value} onChange={(e) => onChange(Number(e.target.value))} />
+    </label>
+  );
+}
+
 type Drag = { mode: "move" | "size" | "rotate" | "pan"; x: number; y: number; layer?: Layer };
 
 export default function PhotoEditor() {
@@ -23,28 +36,28 @@ export default function PhotoEditor() {
   const stage = useRef<HTMLDivElement>(null);
   const images = useRef(new Map<string, HTMLImageElement>());
   const drag = useRef<Drag | null>(null);
-  const last = useRef({ key: "", time: 0 });
+  const lastKey = useRef("");
 
   const doc = draft ?? hist.items[hist.i].doc;
   const layer = doc.layers.find((l) => l.id === sel);
 
-  // same key within a second (a slider being dragged) replaces the last history step
+  // repeated changes with the same key (one slider drag) replace the last history step
   const commit = (label: string, next: Doc, key = "") => {
-    const merge = key !== "" && key === last.current.key && Date.now() - last.current.time < 1000;
-    last.current = { key, time: Date.now() };
+    const merge = key !== "" && key === lastKey.current;
+    lastKey.current = key;
     setHist((h) => {
       const items = h.items.slice(0, merge && h.i > 0 ? h.i : h.i + 1).concat({ label, doc: next });
       return { items, i: items.length - 1 };
     });
     setDraft(null);
   };
-  const patch = (label: string, p: Partial<Layer>) => {
+  const patch = (label: string, p: LayerPatch) => {
     if (!layer || (layer.locked && !("locked" in p) && !("visible" in p))) return;
-    commit(label, { ...doc, layers: doc.layers.map((l) => (l.id === layer.id ? { ...l, ...p } : l)) }, layer.id + label);
+    commit(label, { ...doc, layers: doc.layers.map((l) => (l.id === layer.id ? ({ ...l, ...p } as Layer) : l)) }, layer.id + label);
   };
   const add = (l: Layer, base = doc) => { commit(`Add ${l.type}`, { ...base, layers: [...base.layers, l] }); setSel(l.id); };
   const remove = () => { if (layer && !layer.locked) commit("Delete layer", { ...doc, layers: doc.layers.filter((l) => l.id !== sel) }); };
-  const step = (i: number) => { last.current.key = ""; setHist((h) => ({ ...h, i: Math.max(0, Math.min(h.items.length - 1, i)) })); };
+  const step = (i: number) => { lastKey.current = ""; setHist((h) => ({ ...h, i: Math.max(0, Math.min(h.items.length - 1, i)) })); };
   const fit = (d = doc) => {
     const s = stage.current!;
     setView({ z: Math.min(s.clientWidth / d.w, s.clientHeight / d.h) * 0.9, x: 0, y: 0 });
@@ -62,7 +75,7 @@ export default function PhotoEditor() {
         const first = doc.layers.length === 0;
         const base = first ? { ...doc, w: img.width, h: img.height } : doc;
         const k = first ? 1 : Math.min(1, base.w / img.width / 2);
-        add(newLayer("image", base, { src, name: file.name, w: img.width * k, h: img.height * k }), base);
+        add(newImage(base, file.name, src, img.width * k, img.height * k), base);
         if (first) fit(base);
       };
       img.src = src;
@@ -70,9 +83,20 @@ export default function PhotoEditor() {
     reader.readAsDataURL(file);
   };
 
+  // a released pointer or key, or leaving a field, ends the current history step
+  useEffect(() => {
+    const endStep = (e: Event) => {
+      if (e instanceof KeyboardEvent && !e.key.startsWith("Arrow")) return;
+      lastKey.current = "";
+    };
+    const events = ["pointerup", "keyup", "focusout"];
+    events.forEach((name) => window.addEventListener(name, endStep));
+    return () => events.forEach((name) => window.removeEventListener(name, endStep));
+  }, []);
+
   useEffect(() => {
     doc.layers.forEach((l) => {
-      if (!l.src || images.current.has(l.src)) return;
+      if (l.type !== "image" || images.current.has(l.src)) return;
       const img = new Image();
       img.onload = () => setLoaded((n) => n + 1);
       img.src = l.src;
@@ -99,25 +123,23 @@ export default function PhotoEditor() {
     }
   }, [doc, layer, compare, split, view.z, loaded]);
 
-  // pointer position in the layer's own unrotated coordinates
-  const local = (px: number, py: number, l: Layer) => {
-    const a = (-l.rot * Math.PI) / 180, dx = px - l.x, dy = py - l.y;
-    return { x: dx * Math.cos(a) - dy * Math.sin(a), y: dx * Math.sin(a) + dy * Math.cos(a) };
-  };
-  const point = (e: RPE) => {
-    const r = canvas.current!.getBoundingClientRect();
-    return { x: ((e.clientX - r.left) * doc.w) / r.width, y: ((e.clientY - r.top) * doc.h) / r.height };
-  };
+  const point = (e: RPE) => toDocPoint(e.clientX, e.clientY, canvas.current!.getBoundingClientRect(), doc);
   const down = (e: RPE) => {
     e.currentTarget.setPointerCapture(e.pointerId);
     const p = point(e), near = 14 / view.z;
     if (layer && !layer.locked && !compare) {
-      const q = local(p.x, p.y, layer);
-      if (Math.hypot(q.x, q.y + layer.h / 2 + 30 / view.z) < near) return void (drag.current = { mode: "rotate", ...p, layer });
-      if (Math.abs(Math.abs(q.x) - layer.w / 2) < near && Math.abs(Math.abs(q.y) - layer.h / 2) < near) return void (drag.current = { mode: "size", ...p, layer });
+      const q = toLayerSpace(p.x, p.y, layer);
+      if (Math.hypot(q.x, q.y + layer.h / 2 + 30 / view.z) < near) {
+        drag.current = { mode: "rotate", ...p, layer };
+        return;
+      }
+      if (Math.abs(Math.abs(q.x) - layer.w / 2) < near && Math.abs(Math.abs(q.y) - layer.h / 2) < near) {
+        drag.current = { mode: "size", ...p, layer };
+        return;
+      }
     }
     const hit = [...doc.layers].reverse().find((l) => {
-      const q = local(p.x, p.y, l);
+      const q = toLayerSpace(p.x, p.y, l);
       return l.visible && !l.locked && Math.abs(q.x) <= l.w / 2 && Math.abs(q.y) <= l.h / 2;
     });
     setSel(hit?.id ?? "");
@@ -136,53 +158,48 @@ export default function PhotoEditor() {
     if (d.mode === "move") next = { x: l.x + p.x - d.x, y: l.y + p.y - d.y };
     else if (d.mode === "rotate") next = { rot: Math.round((Math.atan2(p.y - l.y, p.x - l.x) * 180) / Math.PI + 90) };
     else {
-      const q = local(p.x, p.y, l);
+      const q = toLayerSpace(p.x, p.y, l);
       const w = Math.max(10, Math.abs(q.x) * 2);
       next = { w, h: e.shiftKey || l.type !== "image" ? Math.max(10, Math.abs(q.y) * 2) : (w * l.h) / l.w };
     }
-    setDraft({ ...doc, layers: doc.layers.map((x) => (x.id === l.id ? { ...x, ...next } : x)) });
+    setDraft({ ...doc, layers: doc.layers.map((x) => (x.id === l.id ? ({ ...x, ...next } as Layer) : x)) });
   };
   const up = () => { if (draft) commit("Transform layer", draft); drag.current = null; };
 
-  const exportImage = () => {
-    const c = document.createElement("canvas");
-    c.width = doc.w * out.scale; c.height = doc.h * out.scale;
-    const ctx = c.getContext("2d")!;
-    const art = document.createElement("canvas");
-    art.width = doc.w; art.height = doc.h;
-    render(art.getContext("2d")!, doc, images.current);
-    if (out.type === "image/jpeg") { ctx.fillStyle = "#fff"; ctx.fillRect(0, 0, c.width, c.height); }
-    ctx.drawImage(art, 0, 0, c.width, c.height);
-    c.toBlob((blob) => {
-      const a = document.createElement("a");
-      a.href = URL.createObjectURL(blob!);
-      a.download = `${name}.${out.type.split("/")[1]}`;
-      a.click();
-    }, out.type, out.quality);
-  };
+  const download = () => exportImage(doc, images.current, out.type, out.quality, out.scale, name);
   const refresh = async () => setSaved(await db<string[]>("readonly", (s) => s.getAllKeys()));
   const save = async () => {
     try { await db("readwrite", (s) => s.put(doc, name)); await refresh(); setStatus(`Saved "${name}"`); }
     catch { setStatus("Could not save. Browser storage may be full."); }
   };
   const load = async (key: string) => {
-    const d = await db<Doc>("readonly", (s) => s.get(key));
-    setName(key); setSel(""); commit(`Open ${key}`, d); fit(d);
+    try {
+      const stored = await db<unknown>("readonly", (s) => s.get(key));
+      if (!isDoc(stored)) {
+        setStatus(`Could not open "${key}". The saved data is damaged.`);
+        return;
+      }
+      setName(key); setSel(""); commit(`Open ${key}`, stored); fit(stored);
+    } catch {
+      setStatus(`Could not open "${key}".`);
+    }
   };
-  useEffect(() => { refresh(); }, []);
+  useEffect(() => {
+    db<string[]>("readonly", (s) => s.getAllKeys()).then(setSaved).catch(() => setStatus("Could not read saved projects."));
+  }, []);
 
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
       const mod = e.metaKey || e.ctrlKey, k = e.key.toLowerCase();
       if (mod && k === "s") { e.preventDefault(); save(); return; }
-      if (mod && k === "e") { e.preventDefault(); exportImage(); return; }
+      if (mod && k === "e") { e.preventDefault(); download(); return; }
       if ((e.target as HTMLElement).matches("input, select, textarea")) return;
       if (mod && k === "z") { e.preventDefault(); step(hist.i + (e.shiftKey ? 1 : -1)); }
       else if (mod) return;
       else if (k === "delete" || k === "backspace") remove();
-      else if (k === "t") add(newLayer("text", doc));
-      else if (k === "r") add(newLayer("rect", doc));
-      else if (k === "o") add(newLayer("ellipse", doc));
+      else if (k === "t") add(newShape("text", doc));
+      else if (k === "r") add(newShape("rect", doc));
+      else if (k === "o") add(newShape("ellipse", doc));
       else if (k === "0") fit();
       else if (k === "+" || k === "=") zoom(1.2);
       else if (k === "-") zoom(0.8);
@@ -195,17 +212,13 @@ export default function PhotoEditor() {
     return () => window.removeEventListener("keydown", onKey);
   });
 
-  const slider = (label: string, value: number, min: number, max: number, set: (n: number) => void) => (
-    <label key={label} className="flex items-center gap-2">
-      <span className="w-20 capitalize">{label}</span>
-      <input className="min-w-0 flex-1" type="range" min={min} max={max} value={value} onChange={(e) => set(Number(e.target.value))} />
-    </label>
-  );
   const cropTo = (ratio: number) => {
-    const img = images.current.get(layer!.src!)!;
+    if (layer?.type !== "image") return;
+    const img = images.current.get(layer.src);
+    if (!img) return;
     const have = img.width / img.height;
     const x = have > ratio ? (1 - ratio / have) / 2 : 0, y = have < ratio ? (1 - have / ratio) / 2 : 0;
-    patch("Crop", { crop: { l: x, r: x, t: y, b: y }, h: layer!.w / ratio });
+    patch("Crop", { crop: { l: x, r: x, t: y, b: y }, h: layer.w / ratio });
   };
   const resize = (w: number, h: number) => {
     if (w < 1 || h < 1) return;
@@ -227,9 +240,9 @@ export default function PhotoEditor() {
       <header className="flex flex-wrap items-center gap-2 border-b border-zinc-500 p-2">
         <label className="cursor-pointer rounded bg-blue-600 px-3 py-1 text-white">Open image
           <input hidden type="file" accept="image/*" onChange={(e) => { openImage(e.target.files?.[0]); e.target.value = ""; }} /></label>
-        <button onClick={() => add(newLayer("text", doc))}>Text</button>
-        <button onClick={() => add(newLayer("rect", doc))}>Rectangle</button>
-        <button onClick={() => add(newLayer("ellipse", doc))}>Ellipse</button>
+        <button onClick={() => add(newShape("text", doc))}>Text</button>
+        <button onClick={() => add(newShape("rect", doc))}>Rectangle</button>
+        <button onClick={() => add(newShape("ellipse", doc))}>Ellipse</button>
         <button onClick={() => step(hist.i - 1)}>Undo</button>
         <button onClick={() => step(hist.i + 1)}>Redo</button>
         <button onClick={() => zoom(1.2)}>Zoom in</button>
@@ -275,9 +288,9 @@ export default function PhotoEditor() {
                 <button onClick={() => patch("Flip vertical", { flipY: !layer.flipY })}>Flip V</button>
                 <button onClick={remove}>Delete</button>
               </div>
-              {slider("opacity", layer.opacity * 100, 0, 100, (n) => patch("Opacity", { opacity: n / 100 }))}
+              <Slider label="opacity" value={layer.opacity * 100} min={0} max={100} onChange={(n) => patch("Opacity", { opacity: n / 100 })} />
               <label>Blend mode <select value={layer.blend} onChange={(e) => patch("Blend mode", { blend: e.target.value as GlobalCompositeOperation })}>
-                {["source-over", "multiply", "screen", "overlay", "darken", "lighten", "difference"].map((b) => <option key={b} value={b}>{b === "source-over" ? "normal" : b}</option>)}
+                {blendModes.map((b) => <option key={b} value={b}>{b.replace("source-over", "normal")}</option>)}
               </select></label>
               {layer.type === "text" && <input className="num !w-full" value={layer.text} onChange={(e) => patch("Edit text", { text: e.target.value })} />}
               {layer.type !== "image" && <label className="block">Color <input type="color" value={layer.color} onChange={(e) => patch("Color", { color: e.target.value })} /></label>}
@@ -288,12 +301,16 @@ export default function PhotoEditor() {
                     {([["1:1", 1], ["4:3", 4 / 3], ["16:9", 16 / 9]] as const).map(([t, r]) => <button key={t} onClick={() => cropTo(r)}>{t}</button>)}
                     <button onClick={() => patch("Reset crop", { crop: { l: 0, t: 0, r: 0, b: 0 } })}>Reset</button>
                   </div>
-                  {(["l", "r", "t", "b"] as const).map((k) => slider({ l: "left", r: "right", t: "top", b: "bottom" }[k], layer.crop[k] * 100, 0, 45, (n) => patch("Crop", { crop: { ...layer.crop, [k]: n / 100 } })))}
+                  {(["l", "r", "t", "b"] as const).map((k) => (
+                    <Slider key={k} label={cropSides[k]} value={layer.crop[k] * 100} min={0} max={45} onChange={(n) => patch("Crop", { crop: { ...layer.crop, [k]: n / 100 } })} />
+                  ))}
                 </>
               )}
               <h2 className="font-bold">Adjustments</h2>
               <div className="flex gap-1">{Object.entries(presets).map(([t, adj]) => <button key={t} onClick={() => patch(`Preset ${t}`, { adj })}>{t}</button>)}</div>
-              {(Object.keys(noAdj) as (keyof typeof noAdj)[]).map((k) => slider(k, layer.adj[k], 0, k === "blur" ? 20 : k === "grayscale" || k === "sepia" ? 100 : 200, (n) => patch(k, { adj: { ...layer.adj, [k]: n } })))}
+              {(Object.keys(noAdj) as (keyof typeof noAdj)[]).map((k) => (
+                <Slider key={k} label={k} value={layer.adj[k]} min={0} max={sliderMax[k]} onChange={(n) => patch(k, { adj: { ...layer.adj, [k]: n } })} />
+              ))}
             </section>
           )}
           <section className="space-y-1">
@@ -304,8 +321,8 @@ export default function PhotoEditor() {
             <select value={out.scale} onChange={(e) => setOut({ ...out, scale: Number(e.target.value) })}>
               {[0.5, 1, 2].map((s) => <option key={s} value={s}>{s}x size</option>)}
             </select>{" "}
-            <button onClick={exportImage}>Download</button>
-            {slider("quality", out.quality * 100, 10, 100, (n) => setOut({ ...out, quality: n / 100 }))}
+            <button onClick={download}>Download</button>
+            <Slider label="quality" value={out.quality * 100} min={10} max={100} onChange={(n) => setOut({ ...out, quality: n / 100 })} />
           </section>
           <section className="space-y-1">
             <h2 className="font-bold">Projects</h2>
