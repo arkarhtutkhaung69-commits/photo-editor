@@ -1,12 +1,15 @@
 "use client";
 
 import { PointerEvent as RPE, useEffect, useRef, useState } from "react";
-import { Doc, Layer, LayerPatch, db, exportImage, isDoc, newImage, newShape, noAdj, presets, render, toDocPoint, toLayerSpace } from "./editor";
+import { Doc, Layer, LayerPatch, applyPatch, db, exportImage, isDoc, newImage, newShape, noAdj, presets, render, toDocPoint, toLayerSpace } from "./editor";
 
 const empty: Doc = { w: 1200, h: 800, layers: [] };
 const sliderMax: Record<keyof typeof noAdj, number> = { brightness: 200, contrast: 200, saturate: 200, blur: 20, grayscale: 100, sepia: 100 };
 const cropSides = { l: "left", r: "right", t: "top", b: "bottom" } as const;
 const blendModes = ["source-over", "multiply", "screen", "overlay", "darken", "lighten", "difference"];
+const nudges: Record<string, readonly [number, number]> = {
+  arrowright: [5, 0], arrowleft: [-5, 0], arrowdown: [0, 5], arrowup: [0, -5],
+};
 
 function Slider({ label, value, min, max, onChange }: { label: string; value: number; min: number; max: number; onChange: (n: number) => void }) {
   return (
@@ -53,7 +56,7 @@ export default function PhotoEditor() {
   };
   const patch = (label: string, p: LayerPatch) => {
     if (!layer || (layer.locked && !("locked" in p) && !("visible" in p))) return;
-    commit(label, { ...doc, layers: doc.layers.map((l) => (l.id === layer.id ? ({ ...l, ...p } as Layer) : l)) }, layer.id + label);
+    commit(label, { ...doc, layers: doc.layers.map((l) => (l.id === layer.id ? applyPatch(l, p) : l)) }, layer.id + label);
   };
   const add = (l: Layer, base = doc) => { commit(`Add ${l.type}`, { ...base, layers: [...base.layers, l] }); setSel(l.id); };
   const remove = () => { if (layer && !layer.locked) commit("Delete layer", { ...doc, layers: doc.layers.filter((l) => l.id !== sel) }); };
@@ -154,7 +157,7 @@ export default function PhotoEditor() {
       return setView((v) => ({ ...v, x: v.x + dx, y: v.y + dy }));
     }
     const p = point(e), l = d.layer!;
-    let next: Partial<Layer>;
+    let next: LayerPatch;
     if (d.mode === "move") next = { x: l.x + p.x - d.x, y: l.y + p.y - d.y };
     else if (d.mode === "rotate") next = { rot: Math.round((Math.atan2(p.y - l.y, p.x - l.x) * 180) / Math.PI + 90) };
     else {
@@ -162,7 +165,7 @@ export default function PhotoEditor() {
       const w = Math.max(10, Math.abs(q.x) * 2);
       next = { w, h: e.shiftKey || l.type !== "image" ? Math.max(10, Math.abs(q.y) * 2) : (w * l.h) / l.w };
     }
-    setDraft({ ...doc, layers: doc.layers.map((x) => (x.id === l.id ? ({ ...x, ...next } as Layer) : x)) });
+    setDraft({ ...doc, layers: doc.layers.map((x) => (x.id === l.id ? applyPatch(x, next) : x)) });
   };
   const up = () => { if (draft) commit("Transform layer", draft); drag.current = null; };
 
@@ -205,7 +208,8 @@ export default function PhotoEditor() {
       else if (k === "-") zoom(0.8);
       else if (layer && k.startsWith("arrow")) {
         e.preventDefault();
-        patch("Nudge", { x: layer.x + (k === "arrowright" ? 5 : k === "arrowleft" ? -5 : 0), y: layer.y + (k === "arrowdown" ? 5 : k === "arrowup" ? -5 : 0) });
+        const nudge = nudges[k];
+        if (nudge) patch("Nudge", { x: layer.x + nudge[0], y: layer.y + nudge[1] });
       }
     };
     window.addEventListener("keydown", onKey);

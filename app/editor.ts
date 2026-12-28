@@ -8,8 +8,22 @@ export interface ImageLayer extends BaseLayer { type: "image"; src: string; crop
 export interface TextLayer extends BaseLayer { type: "text"; text: string; color: string }
 export interface ShapeLayer extends BaseLayer { type: "rect" | "ellipse"; color: string }
 export type Layer = ImageLayer | TextLayer | ShapeLayer;
-export type LayerPatch = Partial<BaseLayer & { crop: Crop; text: string; color: string }>;
 export interface Doc { w: number; h: number; layers: Layer[] }
+
+export type LayerPatch =
+  | Partial<Omit<ImageLayer, "id" | "type">>
+  | Partial<Omit<TextLayer, "id" | "type">>
+  | Partial<Omit<ShapeLayer, "id" | "type">>;
+
+// applies a partial change to a layer without losing its concrete type
+export function applyPatch(layer: Layer, p: LayerPatch): Layer {
+  switch (layer.type) {
+    case "image": return { ...layer, ...p };
+    case "text": return { ...layer, ...p };
+    case "rect":
+    case "ellipse": return { ...layer, ...p };
+  }
+}
 
 export const noAdj = { brightness: 100, contrast: 100, saturate: 100, blur: 0, grayscale: 0, sepia: 0 };
 export const presets = {
